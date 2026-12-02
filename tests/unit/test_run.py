@@ -92,3 +92,37 @@ def test_copy_sign_in_reads_the_opt_in_profile(tmp_path, monkeypatch):
         run._copy_sign_in()
     rows = sqlite3.connect(wt / "Default" / "Cookies").execute("SELECT name FROM cookies").fetchall()
     assert rows == [("accessKey",)]
+
+
+def _copy_with(tmp_path, monkeypatch, sign_in):
+    import sqlite3
+    monkeypatch.setenv("BU_AGENT_CHROME_PROFILE_DIRECTORY", "Default")
+    if sign_in:
+        monkeypatch.setenv("BU_AGENT_CHROME_SIGN_IN", "someone@example.com")
+    else:
+        monkeypatch.delenv("BU_AGENT_CHROME_SIGN_IN", raising=False)
+    main, wt = tmp_path / "main", tmp_path / "wt"
+    (main / "Default").mkdir(parents=True)
+    db = sqlite3.connect(main / "Default" / "Cookies")
+    db.execute("CREATE TABLE cookies (host_key TEXT, name TEXT)")
+    db.executemany("INSERT INTO cookies VALUES (?, ?)", [
+        (".observepointstaging.com", "accessKey"), (".observepoint.com", "accessKey"),
+        ("observepoint.pagerduty.com", "x"), (".google.com", "SID")])
+    db.commit(); db.close()
+    with patch("browser_harness.run.MAIN_AGENT_CHROME_PROFILE", str(main)), \
+         patch("browser_harness.run.AGENT_CHROME_SIGN_IN_FILE", str(tmp_path / "missing")), \
+         patch("browser_harness.run.AGENT_CHROME_PROFILE", str(wt)):
+        run._copy_sign_in()
+    return sorted(r[0] for r in sqlite3.connect(wt / "Default" / "Cookies").execute("SELECT host_key FROM cookies"))
+
+
+def test_copy_at_start_keeps_prod_only_with_the_sign_in_setting(tmp_path, monkeypatch):
+    assert _copy_with(tmp_path / "a", monkeypatch, False) == [".observepointstaging.com"]
+    assert _copy_with(tmp_path / "b", monkeypatch, True) == [".observepoint.com", ".observepointstaging.com"]
+
+
+def test_agent_chrome_command_names_the_chrome(capsys):
+    with patch("browser_harness.run._agent_chrome_pids", return_value={}):
+        run.agent_chrome_command("status")
+    first = capsys.readouterr().out.splitlines()[0]
+    assert "agent Chrome" in first and "(port " in first

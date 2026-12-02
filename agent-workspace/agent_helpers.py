@@ -26,7 +26,7 @@ another sets its own: BU_CLIENT=<session>-<n> browser-harness -c '...'.
 import json, os, time
 from pathlib import Path
 
-from browser_harness.helpers import CLIENT, _send, cdp, goto_url, list_tabs, wait_for_load
+from browser_harness.helpers import CLIENT, _send, cdp, goto_url, js, list_tabs, wait_for_load
 
 def _app_url():
     """This checkout's dev server URL from moonbeam-dev (~/ObservePoint/dev-router), else the main one.
@@ -183,6 +183,40 @@ def _context(target_id):
 
 _MAIN_AGENT_CHROME = "http://127.0.0.1:9333"  # run.py: the main agent Chrome, ~/.chrome-agents
 _STAGING = "observepointstaging.com"
+_PROD = "observepoint.com"
+_SITE_URL = {_STAGING: "https://master.observepointstaging.com", _PROD: "https://app.observepoint.com"}
+# Opt-in, for one machine (run.py reads the same file): the email of the ObservePoint user that the
+# agents sign in as, in ~/.chrome-agents-sign-in (or BU_AGENT_CHROME_SIGN_IN). With it, a missing or
+# expired sign-in is made again in the main agent Chrome, without the user, and worktree Chromes
+# also get the prod sign-in. Without it, nothing changes.
+_SIGN_IN_FILE = os.path.expanduser("~/.chrome-agents-sign-in")
+
+
+def _sign_in_email():
+    value = os.environ.get("BU_AGENT_CHROME_SIGN_IN")
+    if value is None:
+        try:
+            value = open(_SIGN_IN_FILE).read()
+        except OSError:
+            return None
+    value = value.strip()
+    return value if "@" in value else None
+
+
+def _in_worktree_chrome():
+    return os.environ.get("BU_AGENT_CHROME_PROFILE", "").startswith(
+        os.path.expanduser("~/.chrome-agents-checkouts") + os.sep)
+
+
+def _on_site(domain, site):
+    domain = domain.lstrip(".")
+    return domain == site or domain.endswith("." + site)
+
+
+def _site_of(url):
+    """observepointstaging.com or observepoint.com for an ObservePoint url (also the local app), else None."""
+    host = (url or "").split("//", 1)[-1].split("/", 1)[0].split(":", 1)[0]
+    return next((s for s in (_STAGING, _PROD) if _on_site(host, s)), None)
 
 
 def _token_exp(token):
@@ -194,16 +228,140 @@ def _token_exp(token):
         return 0
 
 
-def _main_cookies():
-    import urllib.request
-    from websockets.sync.client import connect
-    ws_url = json.load(urllib.request.urlopen(f"{_MAIN_AGENT_CHROME}/json/version", timeout=2))["webSocketDebuggerUrl"]
-    with connect(ws_url, open_timeout=2, close_timeout=1) as ws:
-        ws.send(json.dumps({"id": 1, "method": "Storage.getCookies"}))
+def _valid_key(cookies, site):
+    """The accessKey of the site that is good for 10 more minutes, else None."""
+    soon = time.time() + 600
+    return next((c["value"] for c in cookies if c["name"] == "accessKey" and _on_site(c["domain"], site)
+                 and not c.get("partitionKey") and _token_exp(c["value"]) > soon), None)
+
+
+class _MainChrome:
+    """A CDP connection of its own to the main agent Chrome (the daemon of a worktree Chrome talks to
+    the worktree Chrome)."""
+
+    def __init__(self):
+        import urllib.request
+        from websockets.sync.client import connect
+        ws_url = json.load(urllib.request.urlopen(f"{_MAIN_AGENT_CHROME}/json/version", timeout=2))["webSocketDebuggerUrl"]
+        self.ws = connect(ws_url, open_timeout=2, close_timeout=1, max_size=None)
+        self.n = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.ws.close()
+
+    def send(self, method, session=None, **params):
+        self.n += 1
+        msg = {"id": self.n, "method": method, "params": params}
+        if session:
+            msg["sessionId"] = session
+        self.ws.send(json.dumps(msg))
         while True:
-            msg = json.loads(ws.recv(timeout=5))
-            if msg.get("id") == 1:
-                return msg["result"]["cookies"]
+            reply = json.loads(self.ws.recv(timeout=30))
+            if reply.get("id") == self.n:
+                if "error" in reply:
+                    raise RuntimeError(f"{method}: {reply['error'].get('message')}")
+                return reply.get("result", {})
+
+    def cookies(self):
+        return self.send("Storage.getCookies")["cookies"]
+
+
+def _main_cookies():
+    with _MainChrome() as main:
+        return main.cookies()
+
+
+# One step of the ObservePoint SSO sign-in. Returns what it saw or did. "Log in as <email>" when the
+# login page remembers the user (staging), else the email form (prod); then Google signs in with the
+# account the main agent Chrome is signed in to, with no typing. A password field means Google wants
+# the user.
+_SIGN_IN_STEP_JS = """((email) => {
+  if (location.hostname.startsWith('accounts.google.')) {
+    if (document.querySelector('input[type=password]')) return 'password';
+    const account = document.querySelector('[data-identifier="' + email + '"]');
+    if (account && !window.__opSignInChose) { window.__opSignInChose = 1; account.click(); return 'chose'; }
+    return 'google';
+  }
+  if (!location.pathname.startsWith('/login')) return 'left-login';
+  // A click right after the page loads or the email goes in does nothing (2026-12-01, prod). So type
+  // in one step, click in a later one, and click again when the page has not moved after 8 seconds.
+  if (Date.now() - (window.__opSignInClicked || 0) < 8000) return 'wait';
+  const remembered = document.querySelector('.op-login-btn');
+  if (remembered && /^Log in as /.test(remembered.innerText.trim())) {
+    if (remembered.innerText.includes(email)) { window.__opSignInClicked = Date.now(); remembered.click(); return 'clicked'; }
+    const other = document.getElementById('sso-another-user-link');
+    if (other) { other.click(); return 'another-user'; }
+    return 'other-user';
+  }
+  const input = document.getElementById('username');
+  if (input && location.pathname.startsWith('/login-sso')) {
+    if (input.value !== email) {
+      const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      set.call(input, email);
+      input.dispatchEvent(new Event('input', {bubbles: true}));
+      return 'typed';
+    }
+    const button = [...document.querySelectorAll('button')].find(b => b.innerText.trim() === 'Log In');
+    if (!button || button.disabled) return 'wait';
+    window.__opSignInClicked = Date.now();
+    button.click();
+    return 'clicked';
+  }
+  return 'wait';
+})(%s)"""
+
+
+def _sign_in_main(site):
+    """Opt-in (_sign_in_email). Makes sure the main agent Chrome has a valid sign-in for the site
+    (observepointstaging.com or observepoint.com). When it has none, signs in there through SSO in a
+    background tab: no window comes to the front and no one types. Several agents can call it at once:
+    a file lock lets one sign in, and the others then find its sign-in.
+    Returns True when the main agent Chrome is signed in. Raises when Google asks for a password."""
+    email = _sign_in_email()
+    if not email or site not in _SITE_URL:
+        return False
+    import fcntl
+    with open(_SIGN_IN_FILE + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with _MainChrome() as main:
+            if _valid_key(main.cookies(), site):
+                return True
+            tid = main.send("Target.createTarget", url="about:blank", newWindow=True, background=True)["targetId"]
+            try:
+                sid = main.send("Target.attachToTarget", targetId=tid, flatten=True)["sessionId"]
+                main.send("Page.navigate", session=sid, url=_SITE_URL[site] + "/login-sso")
+                seen = []
+                deadline = time.time() + 45
+                while time.time() < deadline:
+                    time.sleep(1)
+                    try:
+                        step = main.send("Runtime.evaluate", session=sid, returnByValue=True,
+                                         expression=_SIGN_IN_STEP_JS % json.dumps(email))["result"].get("value")
+                    except RuntimeError:
+                        continue  # the page is between two documents
+                    # The accessKey comes before the other sign-in cookies (user_id, account_id): a copy
+                    # made at once left the worktree Chrome on the login page (2026-12-01). So wait
+                    # until the app has left the login page, and 2 seconds more.
+                    if step == "left-login" and _valid_key(main.cookies(), site):
+                        time.sleep(2)
+                        return True
+                    if not seen or seen[-1] != step:
+                        seen.append(step)
+                    if step == "password":
+                        raise RuntimeError(
+                            f"Google asks for a password to sign in to {site} in the main agent Chrome. "
+                            "The user must sign in there once: `BU_AGENT_CHROME_SHARED=1 browser-harness --agent-chrome "
+                            f"headed` opens its window; sign in at {_SITE_URL[site]}/login-sso, then "
+                            "`BU_AGENT_CHROME_SHARED=1 browser-harness --agent-chrome headless`.")
+                raise RuntimeError(f"could not sign in to {site} in the main agent Chrome in 45 s (steps: {', '.join(map(str, seen))})")
+            finally:
+                try:
+                    main.send("Target.closeTarget", targetId=tid)
+                except Exception:
+                    pass
 
 
 def _cookie_url(c):
@@ -258,39 +416,52 @@ def _delete_cookies(cookies):
     _set_cookies(gone)
 
 
-def _sync_sign_in():
-    """Gives a worktree's agent Chrome the staging sign-in of the main agent Chrome, so one sign-in by
-    the user covers every agent Chrome, also the ones that started before it (2026-11-09: three QA
-    Chromes started before Jack signed in and stayed signed out).
+def _sync_sign_in(site=_STAGING, sign_in_main=False):
+    """Gives a worktree's agent Chrome the ObservePoint sign-in of the main agent Chrome, so one sign-in
+    covers every agent Chrome, also the ones that started before it (2026-11-09: three QA Chromes
+    started before Jack signed in and stayed signed out). site: observepointstaging.com, or
+    observepoint.com (prod, only with the opt-in setting, _sign_in_email).
 
-    - Copies only *.observepointstaging.com cookies, and deletes Google cookies here: Google ends the
-      session when its sign-in cookies are in more than one browser (see run.py _copy_sign_in).
-    - Writes the cookies without the https-only (Secure) flag. A sign-in on https staging sets an
-      https-only accessKey, and Chrome does not send it to the local app on http
+    - Copies only the cookies of the site. Google cookies stay out (_try_sync_sign_in): Google ends
+      the session when its sign-in cookies are in more than one browser (see run.py _copy_sign_in).
+    - Staging: writes the cookies without the https-only (Secure) flag. A sign-in on https staging
+      sets an https-only accessKey, and Chrome does not send it to the local app on http
       (wtN.localhost.observepointstaging.com:9004), which then goes to Google's sign-in.
-    - Never replaces a sign-in this Chrome made itself, such as "Login as" another account."""
-    if not os.environ.get("BU_AGENT_CHROME_PROFILE", "").startswith(os.path.expanduser("~/.chrome-agents-checkouts") + os.sep):
+    - Never replaces a sign-in this Chrome made itself, such as "Login as" another account. Only a
+      sign-in for the same site counts: on 2026-12-01 a prod sign-in in a worktree Chrome stopped
+      the staging copy.
+    - sign_in_main (opt-in setting only): when the main agent Chrome has no valid sign-in either,
+      sign it in first (_sign_in_main). The main agent Chrome itself only does that step."""
+    opted_in = bool(_sign_in_email())
+    if not _in_worktree_chrome():
+        if opted_in and sign_in_main:
+            _sign_in_main(site)
+        return
+    if site == _PROD and not opted_in:
         return
     mine = cdp("Storage.getCookies")["cookies"]
+    soon = time.time() + 600
+    valid = [c for c in mine if c["name"] == "accessKey" and _on_site(c["domain"], site) and _token_exp(c["value"]) > soon]
+    if any(site == _PROD or not c["secure"] for c in valid):
+        return  # signed in already (staging: for the local app too)
     try:
-        _delete_cookies([c for c in mine if "google." in c["domain"] or c["domain"].endswith("youtube.com")])
-    except Exception as e:  # never let this block the staging copy below
-        print(f"claim_tab: could not delete the Google cookies: {e}")
-    try:
-        main = [c for c in _main_cookies() if c["domain"].endswith(_STAGING) and not c.get("partitionKey")]
+        main_cookies = _main_cookies()
     except Exception:
         return  # the main agent Chrome does not run; the copy at start (run.py) is all there is
-    soon = time.time() + 600
-    main_key = next((c["value"] for c in main if c["name"] == "accessKey" and _token_exp(c["value"]) > soon), None)
+    main_key = _valid_key(main_cookies, site)
+    if valid and any(c["value"] != main_key for c in valid):
+        return  # its own sign-in
     if not main_key:
-        return
-    valid = [c for c in mine if c["name"] == "accessKey" and _token_exp(c["value"]) > soon]
-    if any(not c["secure"] or c["value"] != main_key for c in valid):
-        return  # signed in already, for the local app too, or with its own sign-in
-    _delete_cookies([c for c in mine if c["domain"].endswith(_STAGING)])
+        if not (opted_in and sign_in_main and _sign_in_main(site)):
+            return
+        main_cookies = _main_cookies()
+        if not _valid_key(main_cookies, site):
+            return
+    main = [c for c in main_cookies if _on_site(c["domain"], site) and not c.get("partitionKey")]
+    _delete_cookies([c for c in mine if _on_site(c["domain"], site)])
     cookies = []
     for c in main:
-        secure = c["name"].startswith(("__Secure-", "__Host-"))
+        secure = c["secure"] if site == _PROD else c["name"].startswith(("__Secure-", "__Host-"))
         new = {k: c[k] for k in ("name", "value", "domain", "path", "httpOnly", "priority") if k in c}
         new["secure"] = secure
         if c.get("sameSite") and (secure or c["sameSite"] != "None"):
@@ -301,12 +472,46 @@ def _sync_sign_in():
     _set_cookies(cookies)
 
 
-def _try_sync_sign_in():
+def _try_sync_sign_in(url=None):
+    """url: the page the agent goes to. With the opt-in setting, its site is signed in for sure
+    (in the main agent Chrome too), and the other site is copied when the main one has it."""
     # After _attach(): cdp() calls run in this session's tab, and fail when that tab is gone.
-    try:
-        _sync_sign_in()
-    except Exception as e:
-        print(f"claim_tab: could not copy the staging sign-in from the main agent Chrome: {e}")
+    if _in_worktree_chrome():
+        try:
+            mine = cdp("Storage.getCookies")["cookies"]
+            _delete_cookies([c for c in mine if "google." in c["domain"] or c["domain"].endswith("youtube.com")])
+        except Exception as e:  # never let this block the copy below
+            print(f"claim_tab: could not delete the Google cookies: {e}")
+    target = _site_of(url) or _STAGING
+    for site in (_STAGING, _PROD):
+        try:
+            _sync_sign_in(site, sign_in_main=site == target)
+        except Exception as e:
+            print(f"claim_tab: could not copy the {site} sign-in from the main agent Chrome: {e}")
+
+
+def sign_in(url=None):
+    """Opt-in setting only (~/.chrome-agents-sign-in). Call it when a page shows the ObservePoint
+    login: it signs the main agent Chrome in through SSO (no window, no typing), copies the sign-in
+    to this agent Chrome, and loads the page again. url: the page (default: the current one).
+    Raises with the next step for the user when Google asks for a password."""
+    if not _sign_in_email():
+        raise RuntimeError("sign_in() needs the opt-in setting ~/.chrome-agents-sign-in (the ObservePoint email)")
+    here = js("location.href")
+    url = url or here
+    google = "accounts.google." in url.split("//", 1)[-1].split("/", 1)[0]
+    site = _site_of(url) or (_STAGING if google else None)  # the local app sends a signed-out user to Google
+    if not site:
+        raise RuntimeError(f"sign_in(): {url} is not an ObservePoint page")
+    _sign_in_main(site)
+    _sync_sign_in(site, sign_in_main=True)
+    path = url.split("//", 1)[-1].split("?", 1)[0]
+    if google:
+        url = APP_URL
+    elif "/login" in path:  # a login page: go to the app's start page
+        url = APP_URL if here.startswith(LOCAL_PREFIXES) else _SITE_URL[site] + "/"
+    goto_url(url)
+    wait_for_load()
 
 
 def claim_tab(url=None):
@@ -327,7 +532,7 @@ def claim_tab(url=None):
         _take_lock(state["targetId"], True)  # refresh
         _attach(state["targetId"])
         _prepare()
-        _try_sync_sign_in()
+        _try_sync_sign_in(url or cdp("Target.getTargetInfo", targetId=state["targetId"])["targetInfo"].get("url"))
         return {"targetId": state["targetId"], "owned": True}
 
     # The window opens in the profile Chrome used last: the one run.py started (Default, or the
@@ -338,7 +543,7 @@ def claim_tab(url=None):
     _STATE.write_text(json.dumps(state))
     _attach(tid)
     _prepare()
-    _try_sync_sign_in()  # before the first page loads, which may need the sign-in
+    _try_sync_sign_in(url or APP_URL)  # before the first page loads, which may need the sign-in
     goto_url(url or APP_URL)
     wait_for_load()
     return state

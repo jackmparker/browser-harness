@@ -133,6 +133,7 @@ The *durable* shape of the site — the map, not the diary. Focus on what the ne
 - DOM reads: use js(...) for inspection and extraction when the screenshot shows that coordinates are the wrong tool.
 - Iframe sites (Azure blades, Salesforce): click_at_xy(x, y) passes through; only drop to iframe DOM work when coordinate clicks are the wrong tool.
 - Auth wall: redirected to login → stop and ask the user. Don't type credentials from screenshots.
+- ObservePoint login (staging, the local app or prod): when `~/.chrome-agents-sign-in` exists, call `sign_in()` once. It signs the main agent Chrome in through SSO, copies the sign-in to your Chrome and loads the page again. Without that file, or when it raises, stop and ask the user.
 - Raw CDP for anything helpers don't cover: cdp("Domain.method", params).
 
 ## Design constraints

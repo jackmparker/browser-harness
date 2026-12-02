@@ -27,6 +27,22 @@ _session_client()
 # asks "Allow remote debugging?", and with one profile, so new windows never land in the wrong one.
 MAIN_AGENT_CHROME_PROFILE = os.path.expanduser("~/.chrome-agents")
 CHECKOUT_CHROME_DIR = os.path.expanduser("~/.chrome-agents-checkouts")
+# Opt-in, for one machine: the email of the ObservePoint user the agents sign in as, in this file (or
+# in BU_AGENT_CHROME_SIGN_IN). With it: claim_tab() signs the main agent Chrome in again without the
+# user (agent_helpers._sign_in_main), worktree Chromes also get the prod sign-in, and
+# `--agent-chrome` acts on the Chrome of the caller's tab, with its own mode. Without it, nothing changes.
+AGENT_CHROME_SIGN_IN_FILE = MAIN_AGENT_CHROME_PROFILE + "-sign-in"
+
+
+def _sign_in_email():
+    value = os.environ.get("BU_AGENT_CHROME_SIGN_IN")
+    if value is None:
+        try:
+            value = open(AGENT_CHROME_SIGN_IN_FILE).read()
+        except OSError:
+            return None
+    value = value.strip()
+    return value if "@" in value else None
 
 
 def _checkout_label():
@@ -52,9 +68,11 @@ def _checkout_label():
                 open(record, "w").write(top + "\n")
             except OSError:
                 pass
-    elif record and os.path.exists(record) and sys.argv[1:2] != ["--agent-chrome"]:
+    elif record and os.path.exists(record) and (sys.argv[1:2] != ["--agent-chrome"] or _sign_in_email()):
         # Admin commands (--agent-chrome restart, headed, headless) act on the Chrome of the folder they
-        # run in, never on a remembered one.
+        # run in, never on a remembered one. With the opt-in setting they act on the Chrome of the
+        # caller's tab: on 2026-12-01 a worker in a worktree ran `--agent-chrome headed` from another
+        # folder, and it switched the main agent Chrome, not the one with the worker's tab.
         try:
             top = open(record).read().strip()
         except OSError:
@@ -83,8 +101,11 @@ AGENT_CHROME_PORT = int(os.environ.get("BU_AGENT_CHROME_PORT", "9333"))
 AGENT_CHROME_PROFILE = os.path.expanduser(os.environ.get("BU_AGENT_CHROME_PROFILE", "~/.chrome-agents"))
 # The agent Chrome runs headless (no windows) unless this file says "headed". Headless never takes
 # focus and other apps cannot read its pages. `browser-harness --agent-chrome headed` switches.
-# One mode for all agent Chromes: the main profile's.
-AGENT_CHROME_MODE_FILE = (MAIN_AGENT_CHROME_PROFILE if _LABEL else AGENT_CHROME_PROFILE) + "-mode"
+# One mode for all agent Chromes: the main profile's. With the opt-in sign-in setting, each worktree
+# Chrome has its own mode (a file in its profile, which the watchdog deletes with it), so a switch
+# for one worktree does not change the others or the main one.
+AGENT_CHROME_MODE_FILE = ((os.path.join(AGENT_CHROME_PROFILE, "agent-chrome-mode") if _sign_in_email()
+                           else MAIN_AGENT_CHROME_PROFILE + "-mode") if _LABEL else AGENT_CHROME_PROFILE + "-mode")
 # Opt-in, for one machine: the main agent Chrome opens the profile folder named in this file (or in
 # BU_AGENT_CHROME_PROFILE_DIRECTORY), for example "Profile 2". With neither set, nothing changes:
 # Chrome opens Default and gets no --profile-directory flag. Use it for a managed work account:
@@ -196,7 +217,10 @@ def _copy_sign_in():
     if os.path.exists(os.path.join(src, "Cookies")):
         shutil.copy2(os.path.join(src, "Cookies"), os.path.join(dst, "Cookies"))
         db = sqlite3.connect(os.path.join(dst, "Cookies"))
-        db.execute("DELETE FROM cookies WHERE host_key NOT LIKE '%observepointstaging.com'")
+        keep = "host_key LIKE '%observepointstaging.com'"
+        if _sign_in_email():  # opt-in: the prod sign-in too
+            keep += " OR host_key = 'observepoint.com' OR host_key LIKE '%.observepoint.com'"
+        db.execute(f"DELETE FROM cookies WHERE NOT ({keep})")
         db.commit()
         db.close()
     if os.path.isdir(os.path.join(src, "Local Storage")):
@@ -339,20 +363,30 @@ Commands:
   browser-harness --setup          interactively attach to your running browser
   browser-harness --update [-y]    pull the latest version (agents: pass -y)
   browser-harness --reload         stop the daemon so next call picks up code changes
-  browser-harness --agent-chrome [headless|headed|status|restart]
+  browser-harness --agent-chrome [headless|headed|status|restart] [--force]
                                    run the agent Chrome without windows (default) or with windows;
                                    restart stops a hung agent Chrome and starts it again
 """
 
 
-def agent_chrome_command(want):
+def _chrome_name():
+    """Which agent Chrome this call acts on, for messages."""
+    if AGENT_CHROME_PROFILE.startswith(CHECKOUT_CHROME_DIR + os.sep):
+        return f"worktree agent Chrome {os.path.basename(AGENT_CHROME_PROFILE)} (port {AGENT_CHROME_PORT})"
+    return f"main agent Chrome (port {AGENT_CHROME_PORT})"
+
+
+def agent_chrome_command(want, force=False):
     """Switch the agent Chrome between headless (no windows) and headed (windows you can watch,
     and sign in again when the staging login expires).
     headed: restarts at once, even when agents use it (a person needs the window, for example to
     sign in), and opens a window at the staging sign-in page.
     headless: restarts only when no agent uses it; otherwise at its next start.
     restart: stops the agent Chrome at once (force-stops it when it hangs) and starts it again in
-    its mode. Agents that used it get a new window on their next call."""
+    its mode. Agents that used it get a new window on their next call.
+    With the opt-in sign-in setting: acts on the Chrome of the caller's tab, and headed and restart
+    do not stop a Chrome where another agent has a tab, unless force (--force)."""
+    print(f"{_chrome_name()}:")
     import glob, json, time, urllib.request
     pids = _agent_chrome_pids()
     running = "not running" if not pids else ("headless" if any("--headless" in a for a in pids.values()) else "headed")
@@ -397,6 +431,33 @@ def agent_chrome_command(want):
             except OSError:
                 return
             time.sleep(0.2)
+    def others():
+        """Agents other than the caller with a live tab in this Chrome."""
+        try:
+            pages = {t["id"] for t in json.load(urllib.request.urlopen(f"http://127.0.0.1:{AGENT_CHROME_PORT}/json/list", timeout=3))}
+        except Exception:
+            return []
+        me = os.environ.get("BU_CLIENT") or "default"
+        found = set()
+        for f in glob.glob(f"/tmp/bu-tab-locks/{os.environ.get('BU_NAME', 'default')}/*.json"):
+            try:
+                lock = json.load(open(f))
+            except (OSError, ValueError):
+                continue
+            pid = lock.get("pid")
+            try:
+                os.kill(int(pid), 0)
+            except (OSError, ValueError, TypeError):
+                if pid:
+                    continue
+            if os.path.basename(f)[:-5] in pages and lock.get("name") != me:
+                found.add(lock.get("name", "?"))
+        return sorted(found)
+    if (want == "restart" or (want == "headed" and running != "headed")) and pids and _sign_in_email() \
+            and not force and (users := others()):
+        print(f"agent Chrome: not {'restarted' if want == 'restart' else 'switched to headed'}, because these "
+              f"agents use it: {', '.join(users)}. Add --force to stop their windows anyway.")
+        return 1
     if want == "restart":
         if pids:
             stop(pids)
@@ -407,6 +468,7 @@ def agent_chrome_command(want):
     if want not in ("headless", "headed"):
         print("usage: browser-harness --agent-chrome [headless|headed|status|restart]")
         return 2
+    os.makedirs(os.path.dirname(AGENT_CHROME_MODE_FILE), exist_ok=True)
     open(AGENT_CHROME_MODE_FILE, "w").write(want + "\n")
     if not pids or running == want:
         print(f"agent Chrome: set to {want}" + ("" if not pids else ", already running that way"))
@@ -471,7 +533,8 @@ def main():
         print("daemon stopped — will restart fresh on next call")
         return
     if args and args[0] == "--agent-chrome":
-        sys.exit(agent_chrome_command(args[1] if len(args) > 1 else "status"))
+        rest = [a for a in args[1:] if a != "--force"]
+        sys.exit(agent_chrome_command(rest[0] if rest else "status", force="--force" in args[1:]))
     if args and args[0] == "--debug-clicks":
         os.environ["BH_DEBUG_CLICKS"] = "1"
         args = args[1:]
