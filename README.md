@@ -12,7 +12,8 @@
 >   gets that worktree's own agent Chrome instead (profile `~/.chrome-agents-checkouts/<name>`,
 >   its own port and daemon), started with the staging sign-in copied from the main one. A page
 >   that hangs or crashes Chrome then stops only that worktree's agents.
->   `BU_AGENT_CHROME_SHARED=1` forces the main one.
+>   `BU_AGENT_CHROME_SHARED=1` forces the main one. The sign-in lives in the main one, so a sign-in
+>   check or a sign-in window from inside a worktree needs it.
 >   `run.py` starts it when needed, **headless by default**.
 >   `browser-harness --agent-chrome headed|headless|status` switches; `headed` opens the staging
 >   sign-in page. `browser-harness --agent-chrome restart` stops a hung agent Chrome (force-stop

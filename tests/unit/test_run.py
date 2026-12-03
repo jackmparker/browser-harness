@@ -126,3 +126,10 @@ def test_agent_chrome_command_names_the_chrome(capsys):
         run.agent_chrome_command("status")
     first = capsys.readouterr().out.splitlines()[0]
     assert "agent Chrome" in first and "(port " in first
+
+
+def test_mode_command_keeps_the_main_chrome_choice(monkeypatch):
+    monkeypatch.delenv("BU_AGENT_CHROME_SHARED", raising=False)
+    assert run._mode_command("headless") == "browser-harness --agent-chrome headless"
+    monkeypatch.setenv("BU_AGENT_CHROME_SHARED", "1")
+    assert run._mode_command("headless") == "BU_AGENT_CHROME_SHARED=1 browser-harness --agent-chrome headless"

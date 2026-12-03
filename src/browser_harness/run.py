@@ -376,6 +376,13 @@ def _chrome_name():
     return f"main agent Chrome (port {AGENT_CHROME_PORT})"
 
 
+def _mode_command(mode):
+    """The command that switches this same agent Chrome to mode. A switch for the main agent Chrome
+    run from a worktree needs BU_AGENT_CHROME_SHARED=1 again, or it reaches the worktree's Chrome."""
+    shared = "BU_AGENT_CHROME_SHARED=1 " if os.environ.get("BU_AGENT_CHROME_SHARED") else ""
+    return f"{shared}browser-harness --agent-chrome {mode}"
+
+
 def agent_chrome_command(want, force=False):
     """Switch the agent Chrome between headless (no windows) and headed (windows you can watch,
     and sign in again when the staging login expires).
@@ -507,7 +514,7 @@ def agent_chrome_command(want, force=False):
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
         print(f"agent Chrome: set to headed. Restarted it with a window at {SIGN_IN_URL}."
               + (f" These agents lost their window and get a new one on their next call: {', '.join(busy)}." if busy else "")
-              + " When done: browser-harness --agent-chrome headless")
+              + f" When done: {_mode_command('headless')}")
         return 0
     print(f"agent Chrome: set to {want}. Closed the {running} one; the next browser-harness call starts it {want}.")
     return 0
