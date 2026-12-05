@@ -9,13 +9,17 @@ screencast (Page.startScreencast) as an MJPEG image to a small page.
   reads the session's current tab from claim_tab()'s state file each time it connects. So the
   view comes back by itself after claim_tab() opens a new window, also after the watchdog
   restarts the agent Chrome.
-- Frames run only while a viewer streams, at BU_WATCH_FPS (default 2) frames a second, and Chrome
-  sends a frame only when the page changes. A T3 Code preview tab paints and reports "visible"
+- Frames run only while a viewer streams, at BU_WATCH_FPS (default 30) frames a second at most,
+  and Chrome sends a frame only when the page changes. Frames are sized to the viewer's image box
+  (in device pixels, capped at MAX_SIZE), JPEG quality BU_WATCH_QUALITY (default 50). A T3 Code preview tab paints and reports "visible"
   also while its pane is closed, so the page cannot tell when the user looks. So the viewer
   streams only for 10 minutes after the user moves the mouse over it (or after it opens with
   ?live=1). Paused, it shows a still frame and gets a new one every 30 seconds.
-- The dashboard (/) lists every session with a live tab in any agent Chrome, with its T3 Code
-  thread title and ticket key, and shows the live view of the one the user clicks.
+- The dashboard (/) shows a narrow strip of icons, one per session with a live tab in any agent
+  Chrome (ticket digits or thread initials). The mouse over the strip opens the full list (thread
+  title, ticket key, URL) over the view. The live view of the selected session fills the rest.
+  With exactly one live session, it is selected by itself. /?layout=list gives the older layout
+  with a fixed list column.
 - One server for all agent Chromes, on 127.0.0.1:BU_WATCH_PORT (default 9290). watch_url()
   starts it when it does not answer.
 
@@ -27,7 +31,10 @@ from urllib.parse import parse_qs, urlparse
 
 SERVER_ID = "browser-harness-watch 1"
 PORT = int(os.environ.get("BU_WATCH_PORT", "9290"))
-FPS = max(0.2, float(os.environ.get("BU_WATCH_FPS", "2")))
+FPS = max(0.2, float(os.environ.get("BU_WATCH_FPS", "30")))  # the frame rate cap: the one setting to change
+QUALITY = min(100, max(10, int(os.environ.get("BU_WATCH_QUALITY", "50"))))
+MAX_SIZE = (1920, 1600)  # largest frame, in pixels
+DEFAULT_SIZE = (1280, 1000)  # when the viewer does not say its size
 LOCK_ROOT = Path(os.environ.get("BU_WATCH_LOCK_ROOT", "/tmp/bu-tab-locks"))
 RETRY = 2.0  # seconds between tries to reach the tab
 _SAFE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
@@ -105,6 +112,20 @@ def ticket_of(*texts):
     return None
 
 
+_STOP = {"a", "an", "and", "the", "of", "to", "for", "in", "on", "with", "start", "fix"}
+
+
+def short_label(ticket, title, fallback=""):
+    """The strip icon's label: the ticket digits ('41548'), else 2 to 3 initials of the thread title."""
+    if ticket:
+        return ticket.rsplit("-", 1)[-1]
+    words = re.findall(r"[A-Za-z0-9]+", title or "")
+    words = [w for w in words if w.lower() not in _STOP] or words
+    if words:
+        return "".join(w[0] for w in words[:3]).upper()
+    return (fallback or "?")[:2].upper()
+
+
 _last_pages = {}  # port -> (time, page list): the last answer of each agent Chrome
 
 
@@ -135,10 +156,23 @@ def sessions(titles=True):
         checkout = os.path.basename(state.get("checkout") or "") or (name[len("agents-"):] if name.startswith("agents-") else "main")
         title = thread_title(state.get("thread")) if titles else None
         out.append({"name": name, "client": client, "port": port, "thread": state.get("thread"),
-                    "threadTitle": title, "ticket": ticket_of(checkout, title), "checkout": checkout,
+                    "threadTitle": title, "ticket": (ticket := ticket_of(checkout, title)), "checkout": checkout,
+                    "short": short_label(ticket, title, checkout),
                     "url": page.get("url"), "title": page.get("title"),
                     "view": f"/w/{name}/{client}?port={port}"})
     return out
+
+
+def frame_size(query):
+    """(width, height) for frames from a viewer's '?w=&h=' (device pixels): capped, and rounded up
+    to 64 px so a small resize of the view does not restart the screencast."""
+    q = parse_qs(query.split("?", 1)[-1])
+    try:
+        w, h = int(q["w"][0]), int(q["h"][0])
+    except (KeyError, ValueError, IndexError):
+        return DEFAULT_SIZE
+    up = lambda v, cap: min(cap, max(128, -(-v // 64) * 64))
+    return up(w, MAX_SIZE[0]), up(h, MAX_SIZE[1])
 
 
 class Screencast:
@@ -146,15 +180,22 @@ class Screencast:
 
     def __init__(self, port, name, client, connect=None):
         self.key = (port, name, client)
-        self.viewers = set()  # one asyncio.Queue(maxsize=1) per viewer: only the newest frame waits
+        self.viewers = {}  # asyncio.Queue(maxsize=1) per viewer (only the newest frame waits) -> frame size
         self.last = None  # newest JPEG, so a new viewer sees the page at once
         self.task = None
         self._connect = connect
 
-    def add(self, fresh=False):
+    @property
+    def size(self):
+        """The frame size: big enough for the largest viewer."""
+        if not self.viewers:
+            return DEFAULT_SIZE
+        return max(w for w, _ in self.viewers.values()), max(h for _, h in self.viewers.values())
+
+    def add(self, fresh=False, size=DEFAULT_SIZE):
         """A queue that gets each new frame. fresh: skip the last frame, which can be old."""
         q = asyncio.Queue(maxsize=1)
-        self.viewers.add(q)
+        self.viewers[q] = size
         if self.last and not fresh:
             q.put_nowait(self.last)
         if not self.task or self.task.done():
@@ -162,7 +203,7 @@ class Screencast:
         return q
 
     def remove(self, q):
-        self.viewers.discard(q)
+        self.viewers.pop(q, None)
 
     def publish(self, jpeg):
         self.last = jpeg
@@ -179,7 +220,8 @@ class Screencast:
             state, page = await asyncio.to_thread(resolve, port, name, client)
             if state == "live" and page.get("webSocketDebuggerUrl"):
                 try:
-                    await self._stream(page["webSocketDebuggerUrl"])
+                    if await self._stream(page["webSocketDebuggerUrl"]) == "resize":
+                        continue  # a viewer of another size came or went: start again at once
                 except Exception:
                     pass  # tab closed, Chrome restarted: try again below
             if self.viewers:
@@ -192,11 +234,14 @@ class Screencast:
             from websockets.asyncio.client import connect
         port, name, client = self.key
         async with connect(ws_url, max_size=32 * 2**20, open_timeout=5, ping_interval=None) as ws:
+            size = self.size
             await ws.send(json.dumps({"id": 1, "method": "Page.startScreencast", "params": {
-                "format": "jpeg", "quality": 60, "maxWidth": 1280, "maxHeight": 1000, "everyNthFrame": 1}}))
+                "format": "jpeg", "quality": QUALITY, "maxWidth": size[0], "maxHeight": size[1], "everyNthFrame": 1}}))
             last_ack = 0.0
             try:
                 while self.viewers:
+                    if self.size != size:
+                        return "resize"
                     try:
                         raw = await asyncio.wait_for(ws.recv(), timeout=RETRY)
                     except asyncio.TimeoutError:
@@ -271,10 +316,15 @@ function update() {
   pause.style.display = wanted() ? 'none' : 'block';
   if (wanted()) { if (!streaming) start(); return; }
   if (streaming) stop();
-  if (now - lastStill > STILL && now - painted < 2000) { lastStill = now; img.src = '/frame' + Q + '&t=' + Date.now(); }
+  if (now - lastStill > STILL && now - painted < 2000) { lastStill = now; img.src = '/frame' + Q + dims() + '&t=' + Date.now(); }
 }
 setInterval(update, 1000);
-function start() { streaming = true; img.src = '/stream' + Q + '&t=' + Date.now(); }
+// Frames sized to this view in device pixels: no bigger than what the screen shows.
+function dims() { const r = img.getBoundingClientRect(), d = devicePixelRatio || 1;
+  return '&w=' + Math.round(r.width * d) + '&h=' + Math.round(r.height * d); }
+function start() { streaming = true; img.src = '/stream' + Q + dims() + '&t=' + Date.now(); }
+let resized = 0;
+addEventListener('resize', () => { clearTimeout(resized); resized = setTimeout(() => { if (streaming) start(); }, 500); });
 function stop() { streaming = false; img.removeAttribute('src'); }
 img.onerror = () => { if (streaming) { streaming = false; setTimeout(update, 2000); } };
 async function info() {
@@ -291,7 +341,7 @@ requestAnimationFrame(tick); update(); info(); setInterval(info, 3000);
 </script></body></html>"""
 
 
-DASHBOARD = """<!doctype html><html><head><meta charset="utf-8"><title>Agent tabs</title>
+DASHBOARD_LIST = """<!doctype html><html><head><meta charset="utf-8"><title>Agent tabs</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
 :root{color-scheme:dark}
@@ -344,6 +394,70 @@ async function load() {
 load(); setInterval(load, 5000);
 </script></body></html>"""
 
+DASHBOARD = """<!doctype html><html><head><meta charset="utf-8"><title>Agent tabs</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{color-scheme:dark}
+html,body{margin:0;height:100%;background:#111;color:#ddd;font:13px -apple-system,system-ui,sans-serif}
+#nav{position:fixed;left:0;top:0;bottom:0;width:44px;z-index:2;overflow:hidden auto;background:#181818;border-right:1px solid #333;transition:width .12s,box-shadow .12s}
+#nav:hover,#nav:focus-within{width:280px;box-shadow:4px 0 16px #000a}
+#main{position:fixed;left:45px;top:0;right:0;bottom:0}
+#main iframe{position:absolute;inset:0;width:100%;height:100%;border:0}
+#hint{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;opacity:.7;padding:16px;text-align:center}
+.row{display:flex;align-items:center;gap:8px;width:280px;text-align:left;border:0;background:none;color:inherit;padding:6px 0;cursor:pointer;font:inherit;border-left:3px solid transparent}
+.row:hover{background:#222}
+.row.on{background:#262626;border-left-color:#fc3}
+.ic{position:relative;flex:none;width:38px;margin-left:-3px;text-align:center;font-size:10px;font-weight:700;letter-spacing:-.02em;line-height:28px;color:#fc3}
+.row:not(.on) .ic{color:#bbb}
+.ic::after{content:"";position:absolute;right:4px;top:3px;width:6px;height:6px;border-radius:50%;background:#3c3}
+.txt{min-width:0;flex:1;padding-right:10px}
+.t{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.k{color:#fc3;font-weight:600;margin-right:6px}
+.u{opacity:.6;font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:2px}
+#empty{display:flex;align-items:center;gap:8px;width:280px;padding:6px 0;opacity:.7;white-space:nowrap}
+#empty .ic{color:#777}
+#empty .ic::after{background:#555}
+#nav:not(:hover):not(:focus-within) .txt{visibility:hidden}
+</style></head><body>
+<nav id="nav" aria-label="Live agent tabs"><div id="rows"></div>
+<div id="empty"><span class="ic">&ndash;</span><span class="txt">No agent has a tab open.</span></div></nav>
+<div id="main"><div id="hint">Hover the strip on the left and click a worker to watch its tab. View only.</div></div>
+<script>
+const rows = document.getElementById('rows'), empty = document.getElementById('empty'), main = document.getElementById('main');
+let current = decodeURIComponent(location.hash.slice(1)) || null, frame = null;
+function show(view) {
+  current = view; history.replaceState(null, '', '#' + encodeURIComponent(view));
+  if (!frame) { frame = document.createElement('iframe'); main.appendChild(frame); }
+  frame.src = view + '&live=1';
+  document.getElementById('hint').style.display = 'none';
+  for (const b of rows.children) b.classList.toggle('on', b.dataset.view === view);
+}
+function row(s) {
+  const b = document.createElement('button');
+  b.className = 'row'; b.dataset.view = s.view; b.onclick = () => show(s.view);
+  const ic = document.createElement('span'); ic.className = 'ic'; ic.textContent = s.short || '?';
+  const txt = document.createElement('span'); txt.className = 'txt';
+  const t = document.createElement('div'); t.className = 't';
+  if (s.ticket) { const k = document.createElement('span'); k.className = 'k'; k.textContent = s.ticket; t.appendChild(k); }
+  t.appendChild(document.createTextNode(s.threadTitle || s.checkout + ' ' + s.client.slice(0, 8)));
+  const u = document.createElement('div'); u.className = 'u'; u.textContent = s.url || '';
+  txt.append(t, u);
+  b.title = [s.ticket, s.threadTitle || s.checkout, s.url].filter(Boolean).join('\\n');
+  b.append(ic, txt); b.classList.toggle('on', s.view === current);
+  return b;
+}
+async function load() {
+  let list = [];
+  try { list = await (await fetch('/sessions', {cache: 'no-store'})).json(); }
+  catch (e) { empty.querySelector('.txt').textContent = 'The live view server is not answering.'; }
+  rows.replaceChildren(...list.map(row));
+  empty.style.display = list.length ? 'none' : 'flex';
+  if (list.length === 1 && list[0].view !== current) show(list[0].view);
+  else if (current && !frame && list.some(s => s.view === current)) show(current);
+}
+load(); setInterval(load, 5000);
+</script></body></html>"""
+
 
 def _parse(path):
     """'/w/<name>/<client>?port=N' -> (route, port, name, client), or None when it is not valid."""
@@ -377,7 +491,9 @@ async def _handle(reader, writer):
         if line[1] == "/health":
             return await _reply(writer, "200 OK", "text/plain", SERVER_ID.encode())
         if line[1] == "/" or line[1].startswith("/?"):
-            return await _reply(writer, "200 OK", "text/html; charset=utf-8", DASHBOARD.encode())
+            q = parse_qs(urlparse(line[1]).query)
+            page = DASHBOARD_LIST if q.get("layout") == ["list"] else DASHBOARD
+            return await _reply(writer, "200 OK", "text/html; charset=utf-8", page.encode())
         if line[1] == "/sessions":
             body = json.dumps(await asyncio.to_thread(sessions)).encode()
             return await _reply(writer, "200 OK", "application/json", body)
@@ -395,12 +511,13 @@ async def _handle(reader, writer):
             body = {"state": state, "url": (page or {}).get("url"), "title": (page or {}).get("title")}
             return await _reply(writer, "200 OK", "application/json", json.dumps(body).encode())
         cast = _cast(port, name, client)
+        size = frame_size(line[1])
         if route == "frame":
-            jpeg = await _one_frame(cast)
+            jpeg = await _one_frame(cast, size=size)
             if not jpeg:
                 return await _reply(writer, "503 Service Unavailable", "text/plain", b"no frame\n")
             return await _reply(writer, "200 OK", "image/jpeg", jpeg)
-        await _stream_to(reader, writer, cast)
+        await _stream_to(reader, writer, cast, size)
     except (ConnectionError, asyncio.TimeoutError, asyncio.IncompleteReadError):
         pass
     finally:
@@ -410,11 +527,11 @@ async def _handle(reader, writer):
             pass
 
 
-async def _one_frame(cast, timeout=4.0):
+async def _one_frame(cast, timeout=4.0, size=DEFAULT_SIZE):
     """One current frame: the newest while a stream runs, else a short screencast for one frame."""
     if cast.last and cast.task and not cast.task.done():
         return cast.last
-    q = cast.add(fresh=True)
+    q = cast.add(fresh=True, size=size)
     try:
         return await asyncio.wait_for(q.get(), timeout)
     except asyncio.TimeoutError:
@@ -423,12 +540,13 @@ async def _one_frame(cast, timeout=4.0):
         cast.remove(q)
 
 
-async def _stream_to(reader, writer, cast):
+async def _stream_to(reader, writer, cast, size=DEFAULT_SIZE):
     writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=" + BOUNDARY +
                  b"\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n--" + BOUNDARY + b"\r\n")
     await writer.drain()
-    q = cast.add()
+    q = cast.add(size=size)
     gone = asyncio.create_task(reader.read(1))  # ends when the viewer closes the connection
+    first = True
     try:
         while True:
             get = asyncio.create_task(q.get())
@@ -438,8 +556,12 @@ async def _stream_to(reader, writer, cast):
                 return
             jpeg = get.result()
             # The boundary goes right after each frame: Chrome shows a part only when the next boundary comes.
-            writer.write(b"Content-Type: image/jpeg\r\nContent-Length: " + str(len(jpeg)).encode() +
-                         b"\r\n\r\n" + jpeg + b"\r\n--" + BOUNDARY + b"\r\n")
+            # An <img> shows nothing until its second part, so the first frame goes twice: a page that does
+            # not change sends no second frame.
+            part = (b"Content-Type: image/jpeg\r\nContent-Length: " + str(len(jpeg)).encode() +
+                    b"\r\n\r\n" + jpeg + b"\r\n--" + BOUNDARY + b"\r\n")
+            writer.write(part * (2 if first else 1))
+            first = False
             await writer.drain()
     finally:
         gone.cancel()

@@ -47,6 +47,7 @@ class FakePage:
     """A CDP page connection: sends `frames` screencast frames, records what the server sends."""
     def __init__(self, frames, close_after=False):
         self.frames, self.close_after, self.sent, self.ack_times = list(frames), close_after, [], []
+        self.starts = []  # the params of each Page.startScreencast
         self.inbox = asyncio.Queue()
 
     async def __aenter__(self): return self
@@ -55,6 +56,8 @@ class FakePage:
     async def send(self, raw):
         msg = json.loads(raw)
         self.sent.append(msg["method"])
+        if msg["method"] == "Page.startScreencast":
+            self.starts.append(msg["params"])
         if msg["method"] == "Page.screencastFrameAck":
             self.ack_times.append(time.monotonic())
         if msg["method"] in ("Page.startScreencast", "Page.screencastFrameAck"):
@@ -108,6 +111,34 @@ def test_stream_comes_back_after_the_tab_goes_away(locks, monkeypatch):
         cast.remove(q)
         return got
     assert _run(go()) == [b"before", b"after"]
+
+
+def test_frame_size_follows_the_viewer_and_is_capped():
+    assert watch.frame_size("/stream/agents/s1?port=9333&w=1000&h=700") == (1024, 704)
+    assert watch.frame_size("/stream/agents/s1?port=9333&w=9000&h=9000") == watch.MAX_SIZE
+    assert watch.frame_size("/stream/agents/s1?port=9333") == watch.DEFAULT_SIZE
+    assert watch.frame_size("/stream/agents/s1?port=9333&w=x&h=1") == watch.DEFAULT_SIZE
+
+
+def test_a_bigger_viewer_restarts_the_screencast_at_its_size(locks, monkeypatch):
+    locks("s1", "T1")
+    monkeypatch.setattr(watch, "RETRY", 0.05)
+    monkeypatch.setattr(watch, "_page_list", lambda port: [{"id": "T1", "type": "page", "webSocketDebuggerUrl": "ws://x/devtools/page/T1"}])
+    pages = [FakePage([b"small"]), FakePage([b"big"])]
+    used = list(pages)
+
+    async def go():
+        cast = watch.Screencast(9333, "agents", "s1", connect=lambda *a, **k: pages.pop(0))
+        q1 = cast.add(size=(640, 448))
+        assert await q1.get() == b"small"
+        q2 = cast.add(fresh=True, size=(1600, 1024))
+        got = await q2.get()
+        cast.remove(q1); cast.remove(q2)
+        return got
+    assert _run(go()) == b"big"
+    assert (used[0].starts[0]["maxWidth"], used[0].starts[0]["maxHeight"]) == (640, 448)
+    assert (used[1].starts[0]["maxWidth"], used[1].starts[0]["maxHeight"]) == (1600, 1024)
+    assert used[1].starts[0]["quality"] == watch.QUALITY
 
 
 def test_no_viewer_means_no_connection_to_the_chrome(locks, monkeypatch):
@@ -178,7 +209,7 @@ def test_sessions_lists_only_claims_whose_tab_is_live(tmp_path, monkeypatch):
     got = {s["client"]: s for s in watch.sessions()}
     assert sorted(got) == ["a", "c"]
     assert got["a"]["ticket"] == "WORK-41282" and got["a"]["threadTitle"] == "Start WORK-41282 grid fix"
-    assert got["a"]["view"] == "/w/agents-aikit-work-41282-974c5b/a?port=9401"
+    assert got["a"]["view"] == "/w/agents-aikit-work-41282-974c5b/a?port=9401" and got["a"]["short"] == "41282"
     assert got["c"]["port"] == 9333 and got["c"]["checkout"] == "main"
 
 
@@ -197,3 +228,59 @@ def test_ticket_key_from_worktree_or_title():
     assert watch.ticket_of("aikit-work-41282-974c5b") == "WORK-41282"
     assert watch.ticket_of("aikit-live-view-e10458", "Fix TAG-1234 now") == "TAG-1234"
     assert watch.ticket_of("main", "wt-123 pr-9622-check") is None
+
+
+def test_short_label_is_ticket_digits_else_title_initials():
+    assert watch.short_label("WORK-41548", "Start WORK-41548 grid fix") == "41548"
+    assert watch.short_label(None, "Live view strip for the dashboard") == "LVS"
+    assert watch.short_label(None, "Fix the tabs") == "T"
+    assert watch.short_label(None, None, "main") == "MA"
+
+
+def test_dashboard_is_the_strip_and_layout_list_brings_back_the_old_list(locks):
+    async def go():
+        server = await asyncio.start_server(watch._handle, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        try:
+            strip = await _http(port, b"GET / HTTP/1.1\r\n\r\n")
+            listed = await _http(port, b"GET /?layout=list HTTP/1.1\r\n\r\n")
+        finally:
+            server.close()
+        return strip, listed
+    strip, listed = _run(go())
+    assert strip.endswith(watch.DASHBOARD.encode()) and b"#nav:hover" in strip
+    assert listed.endswith(watch.DASHBOARD_LIST.encode()) and b"Live agent tabs</h1>" in listed
+
+
+def test_stream_sends_its_first_frame_twice_so_a_still_page_shows(locks, monkeypatch):
+    locks("s1", "T1")
+    monkeypatch.setattr(watch, "_page_list", lambda port: [{"id": "T1", "type": "page", "webSocketDebuggerUrl": "ws://x/devtools/page/T1"}])
+    monkeypatch.setattr(watch, "_casts", {})
+    cast = None
+
+    def fake_cast(port, name, client):
+        nonlocal cast
+        cast = cast or watch.Screencast(port, name, client, connect=lambda *a, **k: FakePage([b"STILL-FRAME"]))
+        return cast
+    monkeypatch.setattr(watch, "_cast", fake_cast)
+
+    async def go():
+        server = await asyncio.start_server(watch._handle, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        r, w = await asyncio.open_connection("127.0.0.1", port)
+        w.write(b"GET /stream/agents/s1?port=9333&w=800&h=600 HTTP/1.1\r\n\r\n")
+        await w.drain()
+        data = b""
+        try:
+            while data.count(b"STILL-FRAME") < 2:
+                data += await asyncio.wait_for(r.read(4096), 2)
+            await asyncio.sleep(0.2)
+            try:
+                data += await asyncio.wait_for(r.read(4096), 0.2)
+            except asyncio.TimeoutError:
+                pass
+        finally:
+            w.close()
+            server.close()
+        return data
+    assert _run(go()).count(b"STILL-FRAME") == 2
