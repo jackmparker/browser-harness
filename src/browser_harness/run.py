@@ -326,7 +326,7 @@ def _agent_chrome():
     sys.exit(f"browser-harness: the agent Chrome did not open port {AGENT_CHROME_PORT}")
 
 
-if sys.platform == "darwin" and _agent_env() and sys.argv[1:2] != ["--agent-chrome"]:
+if sys.platform == "darwin" and _agent_env() and sys.argv[1:2] not in (["--agent-chrome"], ["--watch"]):
     _agent_chrome()
 
 from .admin import (
@@ -363,6 +363,7 @@ Commands:
   browser-harness --setup          interactively attach to your running browser
   browser-harness --update [-y]    pull the latest version (agents: pass -y)
   browser-harness --reload         stop the daemon so next call picks up code changes
+  browser-harness --watch          print the live view dashboard of every agent tab (view only)
   browser-harness --agent-chrome [headless|headed|status|restart] [--force]
                                    run the agent Chrome without windows (default) or with windows;
                                    restart stops a hung agent Chrome and starts it again
@@ -542,6 +543,12 @@ def main():
     if args and args[0] == "--agent-chrome":
         rest = [a for a in args[1:] if a != "--force"]
         sys.exit(agent_chrome_command(rest[0] if rest else "status", force="--force" in args[1:]))
+    if args and args[0] == "--watch":
+        # The live view dashboard of every agent tab (browser_harness.watch). Starts no Chrome.
+        from .watch import PORT, ensure_server
+        ensure_server()
+        print(f"http://127.0.0.1:{PORT}/")
+        return
     if args and args[0] == "--debug-clicks":
         os.environ["BH_DEBUG_CLICKS"] = "1"
         args = args[1:]

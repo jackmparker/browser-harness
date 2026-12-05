@@ -163,3 +163,16 @@ def test_sign_in_email_needs_an_email(worktree, monkeypatch):
     assert ah._sign_in_email() is None
     (worktree / "sign-in").write_text("someone@example.com\n")
     assert ah._sign_in_email() == "someone@example.com"
+
+
+# --- live view ---
+
+def test_watch_url_names_this_sessions_chrome_and_starts_the_server(monkeypatch):
+    from browser_harness import watch
+    started = []
+    monkeypatch.setattr(watch, "ensure_server", lambda *a: started.append(1))
+    monkeypatch.setattr(ah, "ME", "sess-1")
+    monkeypatch.setenv("BU_NAME", "agents-wt-x")
+    monkeypatch.setenv("BU_CDP_URL", "http://127.0.0.1:9412")
+    assert ah.watch_url() == f"http://127.0.0.1:{watch.PORT}/w/agents-wt-x/sess-1?port=9412"
+    assert started == [1]

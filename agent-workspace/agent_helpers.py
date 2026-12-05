@@ -539,7 +539,7 @@ def claim_tab(url=None):
     # opt-in work profile). In headed mode, a click in a window of another profile changes that.
     tid = cdp("Target.createTarget", url="about:blank", newWindow=True, background=True)["targetId"]
     _take_lock(tid, owned=True)
-    state = {"targetId": tid, "owned": True}
+    state = {"targetId": tid, "owned": True, **_watch_info()}
     _STATE.write_text(json.dumps(state))
     _attach(tid)
     _prepare()
@@ -561,3 +561,26 @@ def release_tab():
             except RuntimeError: pass
         lock.unlink(missing_ok=True)
     _STATE.unlink(missing_ok=True)
+
+
+def _watch_info():
+    """For the live view dashboard (browser_harness.watch): which Chrome, thread and checkout."""
+    from urllib.parse import urlparse
+    return {"port": urlparse(os.environ.get("BU_CDP_URL") or _MAIN_AGENT_CHROME).port or 9333,
+            "thread": os.environ.get("T3CODE_THREAD_ID"), "checkout": os.environ.get("BU_AGENT_CHECKOUT")}
+
+
+def watch_url():
+    """A read-only live view of this session's tab, for the user. Call it after claim_tab().
+
+    Starts the live view server (browser_harness.watch) when it does not run, and returns its
+    local URL. Open the URL in your own T3 Code preview pane, in the background (preview_open with
+    open: false), so the user can click your thread and watch you test. The view follows this
+    session: it comes back by itself after a new claim_tab() or an agent Chrome restart. Frames
+    run only while the pane shows the view."""
+    from browser_harness import watch
+    watch.ensure_server()
+    state = _read(_STATE)
+    if state and not state.get("thread"):  # a window claimed before this version: add the dashboard info
+        _STATE.write_text(json.dumps({**state, **_watch_info()}))
+    return watch.url_for(os.environ.get("BU_NAME", "default"), ME, _watch_info()["port"])
