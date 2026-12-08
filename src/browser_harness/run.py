@@ -503,8 +503,14 @@ def agent_chrome_command(want, force=False):
     restart_daemon()
     if want == "headed":
         _agent_chrome()
-        req = urllib.request.Request(f"http://127.0.0.1:{AGENT_CHROME_PORT}/json/new?{SIGN_IN_URL}", method="PUT")
-        urllib.request.urlopen(req, timeout=10).read()
+        # Only the main agent Chrome gets the sign-in window. A worktree Chrome copies its staging
+        # sign-in from the main one and has no Google sign-in by design (see _copy_sign_in). On
+        # 2026-12-08 a worker made its worktree Chrome headed for a user check; the user saw this
+        # login window, signed in to Google there, and so put Google's cookies in a second browser.
+        sign_in_window = not AGENT_CHROME_PROFILE.startswith(CHECKOUT_CHROME_DIR + os.sep)
+        if sign_in_window:
+            req = urllib.request.Request(f"http://127.0.0.1:{AGENT_CHROME_PORT}/json/new?{SIGN_IN_URL}", method="PUT")
+            urllib.request.urlopen(req, timeout=10).read()
         # The agent Chrome starts with `open -g`, so the sign-in window opened behind the user's windows
         # and they could not find it (2026-11-09). A person asked for this window: bring it to the front.
         import subprocess
@@ -513,7 +519,8 @@ def agent_chrome_command(want, force=False):
                             f"ObjC.import('AppKit'); $.NSRunningApplication"
                             f".runningApplicationWithProcessIdentifier({pid}).activateWithOptions(3)"],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
-        print(f"agent Chrome: set to headed. Restarted it with a window at {SIGN_IN_URL}."
+        print("agent Chrome: set to headed. Restarted it"
+              + (f" with a window at {SIGN_IN_URL}." if sign_in_window else ". claim_tab() opens the window.")
               + (f" These agents lost their window and get a new one on their next call: {', '.join(busy)}." if busy else "")
               + f" When done: {_mode_command('headless')}")
         return 0
